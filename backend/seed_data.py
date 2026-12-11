@@ -46,4 +46,6 @@ for i in range(34):
   if not any(x['itemId']==m['id'] for x in picked): picked.append({'itemId':m['id'],'name':m['name'],'price':m['price'],'qty':1+_rng.randrange(3)})
  status='Placed' if i<3 else 'Preparing' if i<6 else 'Ready' if i<8 else 'Cancelled' if i%9==0 else 'Completed'
  subtotal,tax,total=_calc(picked)
- ORDERS.append({'id':f'FO-2611-{1034-i}','customer':_names[(i*3)%len(_names)],'phone':f"98{45000000+i*91731:08d}"[-10:],'branchId':branch_id,'type':_types[i%3],'payment':_pays[(i+1)%3],'status':status,'lines':picked,'subtotal':subtotal,'tax':tax,'total':total,'date':(datetime.now(timezone.utc)-timedelta(minutes=i*38)).isoformat()})
+ _days_ago=0 if i<2 else (1 if i<4 else (i-2)*2)
+ _order_dt=(datetime.now(timezone.utc)-timedelta(days=_days_ago,hours=(i*5)%14,minutes=(i*23)%60)).isoformat()
+ ORDERS.append({'id':f'FO-2611-{1034-i}','customer':_names[(i*3)%len(_names)],'phone':f"98{45000000+i*91731:08d}"[-10:],'branchId':branch_id,'type':_types[i%3],'payment':_pays[(i+1)%3],'status':status,'lines':picked,'subtotal':subtotal,'tax':tax,total:total,'date':_order_dt})

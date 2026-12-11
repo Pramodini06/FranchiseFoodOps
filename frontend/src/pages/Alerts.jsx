@@ -13,6 +13,8 @@ const SEVERITY = {
 
 const ACTION_LABELS = {
   '/inventory': 'Review inventory',
+  '/inventory?tab=transfers': 'Review transfer',
+  '/expiry': 'Review expiry',
   '/attendance': 'Review attendance',
   '/orders': 'View orders',
   '/branches': 'View outlet',
@@ -66,7 +68,7 @@ export default function Alerts() {
                   </div>
                 </div>
                 <div className="flex items-center gap-2 sm:pl-12">
-                  {alert.to && <Link className="btn-ghost px-3 py-1.5 text-xs" to={alert.to}>{ACTION_LABELS[alert.to] || 'Review'} <ArrowRight size={13} /></Link>}
+                  {alert.to && <Link className="btn-ghost px-3 py-1.5 text-xs" to={alert.to}>{alert.to.startsWith('/inventory?tab=transfers') ? 'Review transfer' : (ACTION_LABELS[alert.to.split('?')[0]] || 'Review')} <ArrowRight size={13} /></Link>}
                   <button type="button" className="icon-btn" onClick={() => dismissAlert(alert.id)} aria-label={`Dismiss ${alert.title}`} title="Dismiss alert"><X size={16} /></button>
                 </div>
               </div>

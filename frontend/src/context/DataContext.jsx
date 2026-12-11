@@ -10,6 +10,8 @@ const Ctx = createContext(null);
 export function DataProvider({ children }) {
   const [branches, setBranches] = useState(initialBranches), [menu, setMenu] = useState(initialMenu), [orders, setOrders] = useState(initialOrders), [users, setUsers] = useState(initialUsers);
   const [inventory, setInventory] = useState(PREVIEW_INVENTORY), [expenses, setExpenses] = useState([]);
+  const [expiryBatches, setExpiryBatches] = useState([]), [expiryAlertDays, setExpiryAlertDays] = useState(15);
+  const [transfers, setTransfers] = useState([]);
   const [ready, setReady] = useState(false), [dashboardData,setDashboardData]=useState(null), [hasLiveData, setHasLiveData] = useState(false);
   const refresh = useCallback(async () => {
     if (!localStorage.getItem('fops_token')) { setHasLiveData(false); setReady(true); return; }
@@ -18,6 +20,12 @@ export function DataProvider({ children }) {
       setBranches(b); setMenu(m); setOrders(o);
       setHasLiveData(true);
       try { setInventory(await api('/inventory')); } catch { setInventory([]); }
+      try {
+        const [eb, es] = await Promise.all([api('/expiry/batches'), api('/expiry/settings')]);
+        setExpiryBatches(eb);
+        setExpiryAlertDays(es.alertDays || 15);
+      } catch { setExpiryBatches([]); }
+      try { setTransfers(await api('/transfers')); } catch { setTransfers([]); }
       try { setExpenses(await api('/expenses')); } catch { setExpenses([]); }
       try { setUsers(await api('/users')); } catch (e) { if (!String(e.message).includes('cannot')) console.warn('User list unavailable:', e.message); }
     } catch (e) { setHasLiveData(false); console.error('Could not load application data:', e.message); }
@@ -26,7 +34,7 @@ export function DataProvider({ children }) {
   const loadDashboard=useCallback(async(range)=>{const result=await api(`/dashboard?range=${range}`);setDashboardData(result);return result},[]);
   useEffect(() => { refresh(); window.addEventListener('fops:login', refresh); return () => window.removeEventListener('fops:login', refresh); }, [refresh]);
   const value = {
-    branches, menu, orders, users, inventory, expenses, ready, refresh, dashboardData, loadDashboard, hasLiveData,
+    branches, menu, orders, users, inventory, expiryBatches, expiryAlertDays, transfers, expenses, ready, refresh, dashboardData, loadDashboard, hasLiveData,
     addBranch: async (b) => { const x=await api('/branches',{method:'POST',body:JSON.stringify(b)}); setBranches(p=>[x,...p]); return x; },
     updateBranch: async (id,b) => { const x=await api(`/branches/${id}`,{method:'PUT',body:JSON.stringify({...branches.find(y=>y.id===id),...b})}); setBranches(p=>p.map(y=>y.id===id?x:y)); return x; },
     deleteBranch: async (id) => { await api(`/branches/${id}`,{method:'DELETE'}); setBranches(p=>p.filter(x=>x.id!==id)); },
@@ -34,9 +42,9 @@ export function DataProvider({ children }) {
     updateMenuItem: async (id,i) => { const x=await api(`/menu/${id}`,{method:'PUT',body:JSON.stringify({...menu.find(y=>y.id===id),...i})}); setMenu(p=>p.map(y=>y.id===id?x:y)); return x; },
     deleteMenuItem: async (id) => { await api(`/menu/${id}`,{method:'DELETE'}); setMenu(p=>p.filter(x=>x.id!==id)); },
     addOrder: async (o) => { const x=await api('/orders',{method:'POST',body:JSON.stringify(o)}); setOrders(p=>[x,...p]); return x; },
-    setOrderStatus: async (id,status) => { await api(`/orders/${id}/status`,{method:'PATCH',body:JSON.stringify({status})}); setOrders(p=>p.map(x=>x.id===id?{...x,status}:x)); if(status==='Completed') { try { setInventory(await api('/inventory')); } catch { /* Stock data is restricted for staff accounts. */ } } },
-    addInventoryItem: async (item) => { const x=await api('/inventory',{method:'POST',body:JSON.stringify(item)}); setInventory(p=>[x,...p]); return x; },
-    updateInventoryItem: async (id,item) => { const x=await api(`/inventory/${id}`,{method:'PUT',body:JSON.stringify(item)}); setInventory(p=>p.map(v=>v.id===id?x:v)); return x; },
+    setOrderStatus: async (id,status) => { await api(`/orders/${id}/status`,{method:'PATCH',body:JSON.stringify({status})}); setOrders(p=>p.map(x=>x.id===id?{...x,status}:x)); if(status==='Completed') { try { const [inv, eb] = await Promise.all([api('/inventory'), api('/expiry/batches')]); setInventory(inv); setExpiryBatches(eb); } catch { /* Stock data is restricted for staff accounts. */ } } },
+    addInventoryItem: async (item) => { const x=await api('/inventory',{method:'POST',body:JSON.stringify(item)}); setInventory(p=>[x,...p]); try { setExpiryBatches(await api('/expiry/batches')); } catch {} return x; },
+    updateInventoryItem: async (id,item) => { const x=await api(`/inventory/${id}`,{method:'PUT',body:JSON.stringify(item)}); setInventory(p=>p.map(v=>v.id===id?x:v)); try { setExpiryBatches(await api('/expiry/batches')); } catch {} return x; },
     addUser: async (u) => { const x=await api('/users',{method:'POST',body:JSON.stringify({...u,password:u.password||'demo1234'})}); setUsers(p=>[x,...p]); return x; },
     updateUser: async (id,u) => { const x=await api(`/users/${id}`,{method:'PUT',body:JSON.stringify({...users.find(y=>y.id===id),...u,password:u.password||'demo1234'})}); setUsers(p=>p.map(y=>y.id===id?x:y)); return x; },
     deleteUser: async (id) => { await api(`/users/${id}`,{method:'DELETE'}); setUsers(p=>p.filter(x=>x.id!==id)); }
