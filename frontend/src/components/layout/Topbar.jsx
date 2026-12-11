@@ -2,12 +2,14 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Bell, ChevronDown, Menu, PanelLeftClose, PanelLeftOpen, Search, Settings, LogOut, Repeat } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { useData } from '../../context/DataContext';
 import { useToast } from '../../context/ToastContext';
 import { useOperationalAlerts, useOutside } from '../../hooks';
 import { ROLES } from '../../data/roles';
 
 export default function Topbar({ collapsed, onToggleCollapse, onOpenMobile }) {
   const { user, role, roleKey, switchRole, logout } = useAuth();
+  const { refresh } = useData();
   const navigate = useNavigate();
   const toast = useToast();
   const [q, setQ] = useState('');
@@ -34,21 +36,22 @@ export default function Topbar({ collapsed, onToggleCollapse, onOpenMobile }) {
         <span className="hidden rounded-full bg-brand-50 px-3 py-1 text-xs font-semibold text-brand-700 md:inline">{role.label}</span>
 
         <div className="relative" ref={notifRef}>
-          <button aria-label={`Operational alerts${unreadCount ? `, ${unreadCount} unread` : ''}`} className="icon-btn relative" onClick={() => { setNotifOpen(!notifOpen); setProfileOpen(false); }}>
+          <button aria-label={`Operational alerts${unreadCount ? `, ${unreadCount} unread` : ''}`} className="icon-btn relative" onClick={() => { if (!notifOpen) refresh(); setNotifOpen(!notifOpen); setProfileOpen(false); }}>
             <Bell size={20} />{unreadCount > 0 && <span className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-brand-600 text-[9px] font-bold text-white">{unreadCount}</span>}
           </button>
           {notifOpen && (
-            <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] animate-pop overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl">
+            <div className="absolute right-0 mt-2 w-96 max-w-[calc(100vw-2rem)] animate-pop overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl">
               <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
                 <p className="text-sm font-semibold">Operational alerts</p>
                 <button className="text-xs font-medium text-brand-600" onClick={() => { markAllRead(); toast.success('Alerts marked as read'); }}>Mark all read</button>
               </div>
-              <ul className="max-h-80 divide-y divide-slate-100 overflow-y-auto">
-                {alerts.slice(0, 5).map((alert) => (
+              <ul className="max-h-96 divide-y divide-slate-100 overflow-y-auto">
+                {alerts.map((alert) => (
                   <li key={alert.id} className={`relative px-4 py-3 ${alert.unread ? 'bg-brand-50/40' : ''}`}>
                     <button className="w-full pr-6 text-left" onClick={() => { markAlertRead(alert.id); setNotifOpen(false); navigate(alert.to || '/alerts'); }}>
-                      <span className="flex items-center gap-2"><span className={`h-2 w-2 shrink-0 rounded-full ${alert.severity === 'critical' ? 'bg-red-600' : alert.severity === 'warning' ? 'bg-amber-500' : 'bg-brand-600'}`} /><span className="text-sm font-medium">{alert.title}</span></span>
+                      <span className="flex items-center gap-2"><span className={`h-2 w-2 shrink-0 rounded-full ${alert.severity === 'critical' ? 'bg-red-600' : alert.severity === 'warning' ? 'bg-amber-500' : 'bg-brand-600'}`} /><span className="text-sm font-medium text-slate-900">{alert.title}</span></span>
                       <span className="mt-1 block pl-4 text-xs text-slate-500">{alert.branch} · {alert.time}</span>
+                      {alert.detail && <span className="mt-1 line-clamp-2 block pl-4 text-xs text-slate-600">{alert.detail}</span>}
                       <span className="mt-1 block pl-4 text-[11px] text-slate-400">{alert.source}</span>
                     </button>
                     <button aria-label={`Dismiss ${alert.title}`} title="Dismiss alert" className="absolute right-3 top-3 text-xs text-slate-400 hover:text-slate-700" onClick={() => dismissAlert(alert.id)}>×</button>

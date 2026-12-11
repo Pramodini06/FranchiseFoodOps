@@ -10,6 +10,26 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from hashlib import pbkdf2_hmac
 
+from payments import build_payments_router, init_payments_db
+from expiry import (
+    CATEGORY_DEFAULT_SHELF_DAYS,
+    build_expiry_router,
+    create_synchronized_batch,
+    deduct_inventory_fefo,
+    init_expiry_db,
+    local_today,
+    local_today_iso,
+    sync_all_inventory_quantities,
+    sync_inventory_quantity,
+)
+from transfers import build_transfers_router, init_transfers_db
+from gemini import (
+    GeminiServiceError,
+    ask_business_assistant,
+    build_operational_context,
+    generate_business_recommendations,
+)
+
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv('FRANCHISE_DB_PATH', ROOT / 'franchiseops.db'))
 app = FastAPI(title='FranchiseOps API', version='1.0.0')
@@ -70,6 +90,9 @@ def init_db():
         con.execute('INSERT INTO customer_feedback VALUES(?,?,?,?,?,?,?)',('fb-demo-b5','b5','Demo Customer',2,'Sample feedback: order arrived late and was not warm.',stamp(),'New'))
     con.commit()
     con.close()
+    init_payments_db(db, stamp)
+    init_expiry_db(db, stamp)
+    init_transfers_db(db)
 init_db()
 
 ROLE_KEYS={'Super Admin':'super_admin','Franchise Owner':'franchise_owner','Branch Manager':'branch_manager','Staff':'staff'}
@@ -80,9 +103,10 @@ class BranchIn(BaseModel): name:str=Field(min_length=2,max_length=120); short:st
 class MenuIn(BaseModel): name:str=Field(min_length=2,max_length=120); category:str=Field(min_length=2,max_length=80); price:float=Field(ge=0,le=100000); emoji:str='🍽️'; description:str=Field(default='',max_length=500); veg:bool=True; sold:int=Field(default=0,ge=0); branches:list[str]; available:bool=True; image:str=Field(default='',max_length=2000)
 class UserIn(BaseModel): name:str=Field(min_length=2,max_length=120); email:str=Field(pattern=r'^[^\s@]+@[^\s@]+\.[^\s@]+$'); phone:str=Field(min_length=7,max_length=20); role:Literal['Super Admin','Franchise Owner','Branch Manager','Staff']; branchId:str='all'; status:Literal['Active','On leave','Inactive']='Active'; password:str=Field(default='demo1234',min_length=8,max_length=128)
 class OrderLine(BaseModel): itemId:str; name:str=Field(min_length=1,max_length=120); price:float=Field(ge=0); qty:int=Field(gt=0,le=100)
-class OrderIn(BaseModel): customer:str=Field(min_length=2,max_length=120); phone:str=Field(min_length=7,max_length=20); branchId:str; type:Literal['Dine-in','Takeaway','Delivery']; payment:Literal['Cash','Card','UPI']; lines:list[OrderLine]
+class OrderIn(BaseModel): customer:str=Field(min_length=2,max_length=120); phone:str=Field(min_length=7,max_length=20); branchId:str; type:Literal['Dine-in','Takeaway','Delivery']; payment:Literal['Cash','Card','UPI','Net Banking','Cash on Delivery','Pay at Restaurant']; lines:list[OrderLine]
 class StatusIn(BaseModel): status:str=Field(min_length=2,max_length=20)
-class QuestionIn(BaseModel): question:str=Field(min_length=2,max_length=500)
+class ChatTurnIn(BaseModel): role:Literal['user','assistant']; text:str=Field(min_length=1,max_length=4000)
+class QuestionIn(BaseModel): question:str=Field(min_length=2,max_length=500); history:list[ChatTurnIn]=Field(default_factory=list,max_length=20)
 class InventoryIn(BaseModel): name:str=Field(min_length=2,max_length=120); category:str=Field(min_length=2,max_length=80); quantity:float=Field(ge=0); unit:str=Field(min_length=1,max_length=20); minimum:float=Field(ge=0); branchId:str
 class RecipeLineIn(BaseModel): ingredientName:str=Field(min_length=2,max_length=120); quantityPerServing:float=Field(gt=0); unit:str=Field(min_length=1,max_length=20)
 class RecipeIn(BaseModel): menuItemId:str; ingredients:list[RecipeLineIn]
@@ -258,7 +282,11 @@ def get_orders(user=Depends(current_user)):
     else: found=con.execute('SELECT * FROM orders WHERE branchId=? ORDER BY date DESC',(user['branchId'],)).fetchall()
     result=[]
     for row in found:
-        d=dict(row); d['lines']=[dict(x) for x in con.execute('SELECT itemId,name,price,qty FROM order_items WHERE order_id=?',(d['id'],)).fetchall()]; result.append(d)
+        d=dict(row); d['lines']=[dict(x) for x in con.execute('SELECT itemId,name,price,qty FROM order_items WHERE order_id=?',(d['id'],)).fetchall()]
+        pay=con.execute('SELECT id,status,payment_method,payment_submethod,transaction_id,refunded_amount,gateway_order_id,gateway FROM payments WHERE order_id=? ORDER BY created_at DESC LIMIT 1',(d['id'],)).fetchone()
+        if pay:
+            d['paymentInfo']={'paymentId':pay['id'],'status':pay['status'],'method':pay['payment_method'],'submethod':pay['payment_submethod'],'transactionId':pay['transaction_id'],'refundedAmount':pay['refunded_amount'],'gatewayOrderId':pay['gateway_order_id'],'gateway':pay['gateway']}
+        result.append(d)
     con.close(); return result
 @app.get('/api/dashboard')
 def dashboard(period:str=Query(default='daily',alias='range'),user=Depends(current_user)):
@@ -304,55 +332,48 @@ def dashboard(period:str=Query(default='daily',alias='range'),user=Depends(curre
     result={'revenue':revenue,'totalOrders':len(month_orders),'active':sum(b['status']=='Active' for b in branches),'rating':round(sum(b['rating'] for b in branches if b['rating'])/max(1,sum(bool(b['rating']) for b in branches)),1),'orders':orders,'sales':sales,'topItems':topItems,'activities':activities,'branchRevenue':[{'id':b['id'],'name':b.get('short') or b['name'],'revenue':round(sum(o['total'] for o in month_orders if o['branchId']==b['id']),2)} for b in branches]}
     con.close(); return result
 @app.post('/api/assistant/ask')
-def assistant_ask(body:QuestionIn,user=Depends(current_user)):
-    q=body.question.strip().lower(); con=db()
-    if user['role']=='Super Admin': branches=[dict(r) for r in con.execute('SELECT * FROM branches').fetchall()]
-    elif user['role']=='Franchise Owner': branches=[dict(r) for r in con.execute("SELECT * FROM branches WHERE id IN ('b1','b2','b3','b4')").fetchall()]
-    else: branches=[dict(r) for r in con.execute('SELECT * FROM branches WHERE id=?',(user['branchId'],)).fetchall()]
-    ids=[b['id'] for b in branches]; marks=','.join('?' for _ in ids)
-    orders=[dict(r) for r in con.execute(f'SELECT * FROM orders WHERE branchId IN ({marks}) ORDER BY date DESC',ids).fetchall()] if ids else []
-    for o in orders: o['lines']=[dict(x) for x in con.execute('SELECT itemId,name,price,qty FROM order_items WHERE order_id=?',(o['id'],)).fetchall()]
-    bnames={b['id']:b['name'] for b in branches}; today=datetime.now().astimezone().date(); month_start=today.replace(day=1)
-    month=[o for o in orders if o['status']!='Cancelled' and datetime.fromisoformat(o['date']).date()>=month_start]
-    active=[o for o in orders if o['status'] in {'Placed','Preparing','Ready'}]
-    low=q
-    if any(x in low for x in ['revenue','sales','earning','income']):
-        if any(x in low for x in ['today','today\'s']): chosen=[o for o in orders if o['status']!='Cancelled' and datetime.fromisoformat(o['date']).date()==today]; period='today'
-        else: chosen=month; period='this month'
-        answer=f"Your permitted branches recorded ₹{sum(o['total'] for o in chosen):,.2f} in {period} from {len(chosen)} non-cancelled orders."
-    elif any(x in low for x in ['top selling','top-selling','best selling','popular item','most sold']):
-        units={}
-        for o in orders:
-            if o['status']!='Cancelled':
-                for line in o['lines']: units[line['name']]=units.get(line['name'],0)+line['qty']
-        best=sorted(units.items(),key=lambda x:x[1],reverse=True)[:5]
-        answer='Top items by units in saved orders: '+(', '.join(f'{n} ({u})' for n,u in best) if best else 'No order items found.')
-    elif 'order' in low and any(x in low for x in ['active','pending','open','kitchen','status']):
-        answer=f"There are {len(active)} active orders: {sum(o['status']=='Placed' for o in active)} placed, {sum(o['status']=='Preparing' for o in active)} preparing, and {sum(o['status']=='Ready' for o in active)} ready."
-    elif any(x in low for x in ['branch','outlet','franchise','location']):
-        lines=[]
-        for b in branches:
-            bo=[o for o in month if o['branchId']==b['id']]
-            lines.append(f"{b['name']}: {len(bo)} orders, ₹{sum(o['total'] for o in bo):,.2f} sales")
-        answer='Here is the current month summary for branches you can access: '+'; '.join(lines)
-    elif any(x in low for x in ['rating','average rating']):
-        rated=[b for b in branches if b['rating']]
-        answer=f"The average branch rating for your permitted locations is {sum(b['rating'] for b in rated)/max(1,len(rated)):.1f}/5 across {len(rated)} rated branches."
-    elif any(x in low for x in ['low stock','out of stock','inventory','stock level']):
-        inventory=[dict(r) for r in con.execute('SELECT * FROM inventory_items ORDER BY quantity ASC').fetchall() if r['branchId'] in ids]
-        low_items=[i for i in inventory if i['quantity']<=i['minimum']]
-        answer='Low or out-of-stock items: '+('; '.join(f"{i['name']} at {bnames.get(i['branchId'],'outlet')}: {i['quantity']} {i['unit']} (minimum {i['minimum']})" for i in low_items) if low_items else 'None in the saved inventory records.')
-    elif 'expense' in low or 'spending' in low or 'cost' in low:
-        expenses=[dict(r) for r in con.execute('SELECT * FROM expenses WHERE spent_on>=?',(month_start.isoformat(),)).fetchall() if r['branchId'] in ids]
-        answer=f"Saved operating expenses this month total ₹{sum(x['amount'] for x in expenses):,.2f} across {len(expenses)} records."
-    elif any(x in low for x in ['feedback','customer review','complaint']):
-        feedback=[dict(r) for r in con.execute('SELECT * FROM customer_feedback WHERE rating<=2 ORDER BY created_at DESC LIMIT 10').fetchall() if r['branchId'] in ids]
-        answer='Recent low-rated feedback: '+('; '.join(f"{bnames.get(x['branchId'],'outlet')} {x['rating']}/5: {x['comment']}" for x in feedback) if feedback else 'No low-rated feedback is recorded.')
-    elif any(x in low for x in ['help','what can','ask','question']):
-        answer='Ask me about saved order sales, today’s revenue, active order status, top-selling items, branch comparisons, or branch ratings. I can only report data you are permitted to see.'
-    else:
-        answer='I can answer questions about saved order sales, today’s revenue, active order status, top-selling items, branch comparisons, and branch ratings. Try asking one of those.'
-    con.close(); return {'answer':answer,'asOf':stamp(),'scope':user['role']}
+async def assistant_ask(body:QuestionIn,user=Depends(current_user)):
+    con=db()
+    try:
+        context=build_operational_context(con,user,allowed_branch_ids(user))
+    finally:
+        con.close()
+    try:
+        res=await ask_business_assistant(
+            question=body.question,
+            context=context,
+            user=user,
+            history=[model_data(h) for h in body.history],
+        )
+    except GeminiServiceError as exc:
+        raise HTTPException(exc.status_code,str(exc))
+    return {
+        'answer':res['answer'],
+        'suggestedQuestions':res['suggestedQuestions'],
+        'model':res['model'],
+        'asOf':context['asOf'],
+        'scope':user['role'],
+        'permittedBranches':context.get('user',{}).get('permittedBranches',[]),
+    }
+
+@app.get('/api/assistant/recommendations')
+async def assistant_recommendations(user=Depends(current_user)):
+    con=db()
+    try:
+        context=build_operational_context(con,user,allowed_branch_ids(user))
+    finally:
+        con.close()
+    try:
+        res=await generate_business_recommendations(context=context,user=user)
+    except GeminiServiceError as exc:
+        raise HTTPException(exc.status_code,str(exc))
+    return {
+        'recommendations':res['recommendations'],
+        'starterQuestions':res['starterQuestions'],
+        'model':res['model'],
+        'asOf':context['asOf'],
+        'scope':user['role'],
+    }
 @app.post('/api/orders')
 def add_order(body:OrderIn,user=Depends(current_user)):
     scope(user,body.branchId)
@@ -383,35 +404,67 @@ def set_status(order_id:str,body:StatusIn,user=Depends(current_user)):
         latest=con.execute('SELECT status FROM orders WHERE id=?',(order_id,)).fetchone()['status']
         if latest!=current: con.rollback(); con.close(); raise HTTPException(409,'Order status changed; refresh and try again')
         lines=con.execute('SELECT itemId,qty FROM order_items WHERE order_id=?',(order_id,)).fetchall()
-        for line in lines:
-            recipe=con.execute('SELECT ingredient_name,quantity_per_serving,unit FROM branch_recipes WHERE menu_item_id=? AND branchId=?',(line['itemId'],row['branchId'])).fetchall()
-            for ingredient in recipe:
-                needed=ingredient['quantity_per_serving']*line['qty']
-                stock=con.execute('SELECT id,quantity FROM inventory_items WHERE branchId=? AND lower(name)=lower(?) AND lower(unit)=lower(?)',(row['branchId'],ingredient['ingredient_name'],ingredient['unit'])).fetchone()
-                if not stock:
-                    con.rollback(); con.close(); raise HTTPException(409,f"No {ingredient['ingredient_name']} stock record exists for this outlet")
-                if stock['quantity']<needed:
-                    con.rollback(); con.close(); raise HTTPException(409,f"Not enough {ingredient['ingredient_name']} to complete this order")
-                con.execute('UPDATE inventory_items SET quantity=quantity-?,updated_at=? WHERE id=?',(needed,stamp(),stock['id']))
-                con.execute('INSERT INTO stock_movements VALUES(?,?,?,?,?,?)',(uuid4().hex,stock['id'],-needed,'Order consumption',order_id,stamp()))
-    con.execute('UPDATE orders SET status=? WHERE id=?',(body.status,order_id)); con.commit(); con.close(); return {'id':order_id,'status':body.status}
+        try:
+            for line in lines:
+                recipe=con.execute('SELECT ingredient_name,quantity_per_serving,unit FROM branch_recipes WHERE menu_item_id=? AND branchId=?',(line['itemId'],row['branchId'])).fetchall()
+                for ingredient in recipe:
+                    needed=ingredient['quantity_per_serving']*line['qty']
+                    stock=con.execute('SELECT id,quantity FROM inventory_items WHERE branchId=? AND lower(name)=lower(?) AND lower(unit)=lower(?)',(row['branchId'],ingredient['ingredient_name'],ingredient['unit'])).fetchone()
+                    if not stock:
+                        raise HTTPException(409,f"No {ingredient['ingredient_name']} stock record exists for this outlet")
+                    deduct_inventory_fefo(con,inventory_id=stock['id'],needed=needed,reason='Order consumption',reference_id=order_id,user_id=user['id'],now=stamp())
+        except HTTPException:
+            con.rollback(); con.close(); raise
+    con.execute('UPDATE orders SET status=? WHERE id=?',(body.status,order_id))
+    if body.status=='Cancelled':
+        con.execute("UPDATE payments SET status='Cancelled', failure_code='ORDER_CANCELLED', failure_reason='Order was cancelled', updated_at=? WHERE order_id=? AND status='Pending'",(stamp(),order_id))
+    con.commit(); con.close(); return {'id':order_id,'status':body.status}
 
 @app.get('/api/inventory')
 def get_inventory(user=Depends(current_user)):
     require(user,['Super Admin','Franchise Owner','Branch Manager'])
+    con=db(); con.execute('BEGIN IMMEDIATE'); sync_all_inventory_quantities(con,stamp()); con.commit(); con.close()
     ids=allowed_branch_ids(user); return rows('SELECT * FROM inventory_items ORDER BY name',convert=None) if user['role']=='Super Admin' else [r for r in rows('SELECT * FROM inventory_items ORDER BY name') if r['branchId'] in ids]
 @app.post('/api/inventory')
 def add_inventory(body:InventoryIn,user=Depends(current_user)):
-    require(user,['Super Admin','Franchise Owner','Branch Manager']); scope(user,body.branchId); d=model_data(body); iid='inv-'+uuid4().hex[:10]; con=db(); con.execute('INSERT INTO inventory_items VALUES(?,?,?,?,?,?,?,?)',(iid,d['name'].strip(),d['category'],d['quantity'],d['unit'].strip(),d['minimum'],d['branchId'],stamp())); con.execute('INSERT INTO stock_movements VALUES(?,?,?,?,?,?)',(uuid4().hex,iid,d['quantity'],'Opening stock',None,stamp())); con.commit(); con.close(); return {'id':iid,**d}
+    require(user,['Super Admin','Franchise Owner','Branch Manager']); scope(user,body.branchId); d=model_data(body); iid='inv-'+uuid4().hex[:10]; now=stamp(); con=db(); con.execute('BEGIN IMMEDIATE')
+    try:
+        con.execute('INSERT INTO inventory_items VALUES(?,?,?,?,?,?,?,?)',(iid,d['name'].strip(),d['category'],0.0,d['unit'].strip(),d['minimum'],d['branchId'],now))
+        if d['quantity']>0:
+            exp_iso=(local_today()+timedelta(days=CATEGORY_DEFAULT_SHELF_DAYS.get(d['category'],20))).isoformat()
+            create_synchronized_batch(con,inventory_id=iid,branch_id=d['branchId'],supplier_id=None,batch_number=f"BAT-{iid.upper()}",ingredient_name=d['name'].strip(),category=d['category'],unit=d['unit'].strip(),received_date=local_today_iso(),expiry_date=exp_iso,quantity=d['quantity'],unit_cost=0.0,notes='Created from Inventory Management',reason='Opening stock',reference_id=iid,user_id=user['id'],now=now)
+        else:
+            con.execute('INSERT INTO stock_movements VALUES(?,?,?,?,?,?)',(uuid4().hex,iid,0.0,'Opening stock',None,now))
+        con.commit()
+    except Exception:
+        con.rollback(); con.close(); raise
+    con.close(); return {'id':iid,**d}
 @app.put('/api/inventory/{item_id}')
 def update_inventory(item_id:str,body:InventoryIn,user=Depends(current_user)):
-    require(user,['Super Admin','Franchise Owner','Branch Manager']); d=model_data(body); con=db(); old=con.execute('SELECT * FROM inventory_items WHERE id=?',(item_id,)).fetchone()
-    if not old: con.close(); raise HTTPException(404,'Inventory item not found')
+    require(user,['Super Admin','Franchise Owner','Branch Manager']); d=model_data(body); con=db(); con.execute('BEGIN IMMEDIATE')
+    old=con.execute('SELECT * FROM inventory_items WHERE id=?',(item_id,)).fetchone()
+    if not old: con.rollback(); con.close(); raise HTTPException(404,'Inventory item not found')
     scope(user,old['branchId'])
-    if d['branchId']!=old['branchId']: con.close(); raise HTTPException(400,'Move stock by creating an item at the destination branch')
-    delta=d['quantity']-old['quantity']; con.execute('UPDATE inventory_items SET name=?,category=?,quantity=?,unit=?,minimum=?,updated_at=? WHERE id=?',(d['name'].strip(),d['category'],d['quantity'],d['unit'].strip(),d['minimum'],stamp(),item_id))
-    if delta: con.execute('INSERT INTO stock_movements VALUES(?,?,?,?,?,?)',(uuid4().hex,item_id,delta,'Manual adjustment',None,stamp()))
-    con.commit(); con.close(); return {'id':item_id,**d}
+    if d['branchId']!=old['branchId']: con.rollback(); con.close(); raise HTTPException(400,'Move stock by creating an item at the destination branch')
+    now=stamp()
+    try:
+        sync_inventory_quantity(con,item_id,now)
+        synced_old=con.execute('SELECT quantity FROM inventory_items WHERE id=?',(item_id,)).fetchone()['quantity']
+        con.execute('UPDATE inventory_items SET name=?,category=?,unit=?,minimum=?,updated_at=? WHERE id=?',(d['name'].strip(),d['category'],d['unit'].strip(),d['minimum'],now,item_id))
+        delta=round(float(d['quantity'])-float(synced_old),4)
+        if delta>0:
+            exp_iso=(local_today()+timedelta(days=CATEGORY_DEFAULT_SHELF_DAYS.get(d['category'],20))).isoformat()
+            create_synchronized_batch(con,inventory_id=item_id,branch_id=old['branchId'],supplier_id=None,batch_number=f"BAT-ADJ-{uuid4().hex[:6].upper()}",ingredient_name=d['name'].strip(),category=d['category'],unit=d['unit'].strip(),received_date=local_today_iso(),expiry_date=exp_iso,quantity=delta,unit_cost=0.0,notes='Manual stock adjustment from Inventory Management',reason='Manual adjustment',reference_id=item_id,user_id=user['id'],now=now)
+        elif delta<0:
+            deduct_inventory_fefo(con,inventory_id=item_id,needed=abs(delta),reason='Manual adjustment',reference_id=item_id,user_id=user['id'],now=now)
+        con.execute('UPDATE inventory_batches SET ingredient_name=?,category=?,unit=? WHERE inventory_id=?',(d['name'].strip(),d['category'],d['unit'].strip(),item_id))
+        final_qty=sync_inventory_quantity(con,item_id,now)
+        con.commit()
+    except HTTPException:
+        con.rollback(); con.close(); raise
+    except Exception:
+        con.rollback(); con.close(); raise
+    con.close(); return {'id':item_id,**d,'quantity':final_qty}
 
 @app.get('/api/recipes')
 def get_recipes(user=Depends(current_user)):
@@ -473,11 +526,13 @@ def receive_purchase(purchase_id:str,user=Depends(current_user)):
     if not purchase: con.close(); raise HTTPException(404,'Purchase not found')
     scope(user,purchase['branchId'])
     if purchase['status']!='Draft': con.close(); raise HTTPException(409,'Only draft purchases can be received')
-    con.execute('BEGIN IMMEDIATE'); lines=con.execute('SELECT * FROM purchase_items WHERE purchase_id=?',(purchase_id,)).fetchall()
-    for line in lines:
-        con.execute('UPDATE inventory_items SET quantity=quantity+?,updated_at=? WHERE id=?',(line['quantity'],stamp(),line['inventory_id']))
-        con.execute('INSERT INTO stock_movements VALUES(?,?,?,?,?,?)',(uuid4().hex,line['inventory_id'],line['quantity'],'Purchase receipt',purchase_id,stamp()))
-    con.execute("UPDATE purchases SET status='Received',received_at=? WHERE id=?",(stamp(),purchase_id)); con.commit(); con.close(); return {'id':purchase_id,'status':'Received'}
+    con.execute('BEGIN IMMEDIATE'); lines=con.execute('SELECT * FROM purchase_items WHERE purchase_id=?',(purchase_id,)).fetchall(); now=stamp()
+    for idx,line in enumerate(lines,start=1):
+        inv=con.execute('SELECT * FROM inventory_items WHERE id=?',(line['inventory_id'],)).fetchone()
+        if inv:
+            exp_iso=(local_today()+timedelta(days=CATEGORY_DEFAULT_SHELF_DAYS.get(inv['category'],20))).isoformat()
+            create_synchronized_batch(con,inventory_id=inv['id'],branch_id=inv['branchId'],supplier_id=purchase['supplier_id'],batch_number=f"BAT-{purchase_id}-{idx}",ingredient_name=inv['name'],category=inv['category'],unit=inv['unit'],received_date=local_today_iso(),expiry_date=exp_iso,quantity=line['quantity'],unit_cost=line['unit_cost'],notes=f'Received via purchase {purchase_id}',reason='Purchase receipt',reference_id=purchase_id,user_id=user['id'],now=now)
+    con.execute("UPDATE purchases SET status='Received',received_at=? WHERE id=?",(now,purchase_id)); con.commit(); con.close(); return {'id':purchase_id,'status':'Received'}
 
 @app.get('/api/expenses')
 def get_expenses(user=Depends(current_user)):
@@ -600,4 +655,48 @@ def recommendations(user=Depends(current_user)):
         if previous>=1000 and current<=previous*.65:
             branch_name=next((o['branchName'] for o in branch_sales),branch_id)
             signals.append({'id':'sales-drop:'+branch_id,'type':'Sales trend','severity':'warning','branchId':branch_id,'branch':branch_name,'title':f'Sales declined at {branch_name}','evidence':f"₹{current:,.0f} in the latest 7 days versus ₹{previous:,.0f} in the prior 7 days.",'recommendation':'Review order volume, opening hours and customer feedback before changing staffing or menu plans.'})
+    setting_row=con.execute('SELECT alert_days FROM expiry_alert_settings WHERE user_id=?',(user['id'],)).fetchone()
+    alert_days=int(setting_row['alert_days']) if setting_row else 15
+    today_date=local_today()
+    exp_batches=con.execute("SELECT eb.*, b.name AS branchName FROM inventory_batches eb JOIN branches b ON b.id=eb.branch_id WHERE eb.status='Active' AND eb.available_quantity>0 ORDER BY eb.expiry_date ASC").fetchall()
+    for batch in exp_batches:
+        if batch['branch_id'] not in allowed:
+            continue
+        days_left=(datetime.strptime(batch['expiry_date'][:10],'%Y-%m-%d').date()-today_date).days
+        if days_left<0:
+            signals.append({'id':'expiry-expired:'+batch['id'],'type':'Expired stock','severity':'critical','branchId':batch['branch_id'],'branch':batch['branchName'],'title':f"{batch['ingredient_name']} ({batch['batch_number']}) expired",'evidence':f"{batch['available_quantity']:g} {batch['unit']} expired {abs(days_left)} day(s) ago on {batch['expiry_date']}.",'recommendation':'Mark this expired batch as wastage immediately; it is blocked from orders and recipes.','action':{'type':'expiry','batchId':batch['id']}})
+        elif days_left<=alert_days:
+            signals.append({'id':'expiry-soon:'+batch['id'],'type':'Expiring soon','severity':'critical' if days_left<=3 else 'warning','branchId':batch['branch_id'],'branch':batch['branchName'],'title':f"{batch['ingredient_name']} ({batch['batch_number']}) expires {'today' if days_left==0 else f'in {days_left} day(s)'}",'evidence':f"{batch['available_quantity']:g} {batch['unit']} expiring on {batch['expiry_date']} (within {alert_days}-day alert window).",'recommendation':'Prioritize this batch via FEFO consumption or review stock levels before expiry.','action':{'type':'expiry','batchId':batch['id']}})
     con.close(); return {'generatedAt':stamp(),'mode':'rules','signals':signals}
+
+app.include_router(
+    build_payments_router(
+        db_fn=db,
+        stamp_fn=stamp,
+        current_user_dep=current_user,
+        scope_fn=scope,
+        allowed_branch_ids_fn=allowed_branch_ids,
+        require_fn=require,
+    )
+)
+
+app.include_router(
+    build_expiry_router(
+        db_fn=db,
+        stamp_fn=stamp,
+        current_user_dep=current_user,
+        scope_fn=scope,
+        allowed_branch_ids_fn=allowed_branch_ids,
+        require_fn=require,
+    )
+)
+
+app.include_router(
+    build_transfers_router(
+        db_fn=db,
+        stamp_fn=stamp,
+        current_user_dep=current_user,
+        allowed_branch_ids_fn=allowed_branch_ids,
+        require_fn=require,
+    )
+)

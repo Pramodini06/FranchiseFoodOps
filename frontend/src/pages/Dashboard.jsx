@@ -64,7 +64,7 @@ function StaffDashboard() {
 
 export default function Dashboard() {
   const { role, roleKey, user } = useAuth();
-  const { branches, orders, menu, loadDashboard } = useData();
+  const { branches, orders, menu, expiryBatches, expiryAlertDays, loadDashboard } = useData();
   const { scopeBranches, ids } = useScope();
   const demoLoading = useFakeLoad(300);
   const [range, setRange] = useState('daily');
@@ -92,7 +92,12 @@ export default function Dashboard() {
   const branchData = (analytics?.branchRevenue || scopeBranches.filter(b=>b.revenue).map(b=>({name:b.short,revenue:b.revenue}))).filter(b=>b.revenue>0).map(b=>({name:b.name||b.short,revenue:b.revenue}));
   const pendingOrders = sOrders.filter((o) => o.status === 'Placed').length;
   const inactiveBranches = scopeBranches.filter((b) => b.status !== 'Active');
+  const scopedBatches = role.canManageInventory ? expiryBatches.filter((b) => ids.includes(b.branch_id) && b.status === 'Active' && b.available_quantity > 0) : [];
+  const expiredBatches = scopedBatches.filter((b) => b.daysRemaining < 0);
+  const soonBatches = scopedBatches.filter((b) => b.daysRemaining >= 0 && b.daysRemaining <= expiryAlertDays);
   const alerts = [
+    ...(expiredBatches.length ? [{ title: `${expiredBatches.length} expired stock batch${expiredBatches.length === 1 ? '' : 'es'}`, detail: expiredBatches.slice(0, 3).map((b) => `${b.ingredient_name} (${b.branchShort || b.branchName})`).join(', '), to: role.nav.includes('expiry') ? '/expiry' : null }] : []),
+    ...(soonBatches.length ? [{ title: `${soonBatches.length} batch${soonBatches.length === 1 ? '' : 'es'} expiring within ${expiryAlertDays} days`, detail: soonBatches.slice(0, 3).map((b) => `${b.ingredient_name} · ${b.daysRemaining}d left (${b.branchShort || b.branchName})`).join(', '), to: role.nav.includes('expiry') ? '/expiry' : null }] : []),
     ...(pendingOrders ? [{ title: `${pendingOrders} new ${pendingOrders === 1 ? 'order' : 'orders'} waiting`, detail: 'Review newly placed orders and move them into preparation.', to: role.nav.includes('orders') ? '/orders' : null }] : []),
     ...(inactiveBranches.length ? [{ title: `${inactiveBranches.length} ${inactiveBranches.length === 1 ? 'outlet needs' : 'outlets need'} attention`, detail: inactiveBranches.map((b) => b.name).join(', '), to: role.nav.includes('branches') ? '/branches' : null }] : [])
   ];

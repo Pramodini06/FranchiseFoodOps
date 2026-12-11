@@ -16,6 +16,10 @@ export function buildOperationalAlerts({
   orders = [],
   attendance = [],
   inventory = [],
+  expiryBatches = [],
+  expiryAlertDays = 15,
+  transfers = [],
+  scopedBranchIds = [],
   date = new Date(),
   hasLiveData = false,
   includeBusinessAlerts = true,
@@ -46,6 +50,161 @@ export function buildOperationalAlerts({
         source: hasLiveData ? 'Saved inventory data' : 'Preview only',
         to: '/inventory'
       });
+    });
+
+    expiryBatches.forEach((batch) => {
+      if (batch.status !== 'Active' || Number(batch.available_quantity) <= 0) return;
+      const days = Number(batch.daysRemaining);
+      if (Number.isNaN(days)) return;
+      const branchLabel = batch.branchName || branchNames.get(batch.branch_id) || 'Unassigned outlet';
+      if (days < 0) {
+        alerts.push({
+          id: `expiry:expired:${batch.id}`,
+          type: 'Expired stock',
+          severity: 'critical',
+          title: `${batch.ingredient_name} (${batch.batch_number}) has expired`,
+          branch: branchLabel,
+          branchId: batch.branch_id,
+          time: `Expired ${batch.expiry_date}`,
+          detail: `${batch.available_quantity} ${batch.unit} expired ${Math.abs(days)} day(s) ago and cannot be used in orders. Mark as wastage.`,
+          source: 'Saved batch expiry data',
+          to: '/expiry'
+        });
+      } else if (days <= expiryAlertDays) {
+        alerts.push({
+          id: `expiry:soon:${batch.id}:${expiryAlertDays}`,
+          type: days <= 3 ? 'Expiring urgently' : 'Expiring soon',
+          severity: days <= 3 ? 'critical' : 'warning',
+          title: days === 0
+            ? `${batch.ingredient_name} (${batch.batch_number}) expires today`
+            : `${batch.ingredient_name} (${batch.batch_number}) expires in ${days} day${days === 1 ? '' : 's'}`,
+          branch: branchLabel,
+          branchId: batch.branch_id,
+          time: `Expires ${batch.expiry_date}`,
+          detail: `${batch.available_quantity} ${batch.unit} remaining (alert window: ${expiryAlertDays} days). Prioritize via FEFO or log wastage.`,
+          source: 'Saved batch expiry data',
+          to: '/expiry'
+        });
+      }
+    });
+
+    transfers.forEach((tr) => {
+      const srcName = tr.sourceBranchShort || tr.sourceBranchName || tr.source_branch_id;
+      const dstName = tr.destinationBranchShort || tr.destinationBranchName || tr.destination_branch_id;
+      const route = `${srcName} → ${dstName}`;
+      const stampLabel = tr.updated_at ? timeLabel(tr.updated_at) : 'Saved transfer';
+      const qtySummary = `${tr.requested_qty} ${tr.unit}`;
+      const targetUrl = `/inventory?tab=transfers&transferId=${encodeURIComponent(tr.id)}`;
+      const isAllowed = (targets) => !scopedBranchIds.length || targets.some((bid) => scopedBranchIds.includes(bid));
+
+      if (tr.status === 'Pending' && isAllowed([tr.destination_branch_id])) {
+        alerts.push({
+          id: `transfer:${tr.id}:Pending`,
+          type: 'Transfer request',
+          severity: 'warning',
+          title: `${tr.id} · ${tr.ingredient_name} (${qtySummary}) · Pending`,
+          branch: route,
+          branchId: tr.destination_branch_id,
+          time: stampLabel,
+          detail: `New request from ${srcName} to ${dstName} for ${qtySummary} of ${tr.ingredient_name} (${tr.reason}).`,
+          source: 'Stock transfer workflow',
+          to: targetUrl
+        });
+      } else if (tr.status === 'Approved' && isAllowed([tr.source_branch_id])) {
+        alerts.push({
+          id: `transfer:${tr.id}:Approved`,
+          type: 'Transfer approved',
+          severity: 'info',
+          title: `${tr.id} · ${tr.ingredient_name} (${qtySummary}) · Approved`,
+          branch: route,
+          branchId: tr.source_branch_id,
+          time: stampLabel,
+          detail: `Approved for dispatch from ${srcName} to ${dstName}: ${qtySummary} of ${tr.ingredient_name}.`,
+          source: 'Stock transfer workflow',
+          to: targetUrl
+        });
+      } else if (tr.status === 'Rejected' && isAllowed([tr.source_branch_id])) {
+        alerts.push({
+          id: `transfer:${tr.id}:Rejected`,
+          type: 'Transfer rejected',
+          severity: 'warning',
+          title: `${tr.id} · ${tr.ingredient_name} (${qtySummary}) · Rejected`,
+          branch: route,
+          branchId: tr.source_branch_id,
+          time: stampLabel,
+          detail: `${srcName} → ${dstName}: ${tr.rejection_reason || 'Transfer request rejected.'}`,
+          source: 'Stock transfer workflow',
+          to: targetUrl
+        });
+      } else if (tr.status === 'Dispatched' && isAllowed([tr.destination_branch_id])) {
+        alerts.push({
+          id: `transfer:${tr.id}:Dispatched`,
+          type: 'Transfer dispatched',
+          severity: 'info',
+          title: `${tr.id} · ${tr.ingredient_name} (${tr.dispatched_qty} ${tr.unit}) · Dispatched`,
+          branch: route,
+          branchId: tr.destination_branch_id,
+          time: stampLabel,
+          detail: `${tr.dispatched_qty} ${tr.unit} of ${tr.ingredient_name} dispatched from ${srcName} to ${dstName}.`,
+          source: 'Stock transfer workflow',
+          to: targetUrl
+        });
+      } else if (tr.status === 'Partially Received' && isAllowed([tr.source_branch_id, tr.destination_branch_id])) {
+        const hasMismatch = Number(tr.discrepancy_qty) > 0;
+        alerts.push({
+          id: `transfer:${tr.id}:Partially Received:${tr.received_qty}:${tr.discrepancy_qty}`,
+          type: hasMismatch ? 'Partial receipt & mismatch' : 'Partial receipt',
+          severity: 'warning',
+          title: `${tr.id} · ${tr.ingredient_name} (${tr.received_qty}/${tr.dispatched_qty} ${tr.unit}) · Partially Received`,
+          branch: route,
+          branchId: tr.destination_branch_id,
+          time: stampLabel,
+          detail: `${srcName} → ${dstName}: ${tr.received_qty} ${tr.unit} received, ${tr.in_transit_qty} ${tr.unit} in transit${hasMismatch ? `, ${tr.discrepancy_qty} ${tr.unit} mismatch` : ''}.`,
+          source: 'Stock transfer workflow',
+          to: targetUrl
+        });
+      } else if (tr.status === 'Received') {
+        if (Number(tr.discrepancy_qty) > 0 && isAllowed([tr.source_branch_id, tr.destination_branch_id])) {
+          alerts.push({
+            id: `transfer:${tr.id}:Discrepancy:${tr.discrepancy_qty}`,
+            type: 'Transfer discrepancy',
+            severity: 'critical',
+            title: `${tr.id} · ${tr.ingredient_name} (${tr.received_qty}/${tr.dispatched_qty} ${tr.unit}) · Received (Mismatch)`,
+            branch: route,
+            branchId: tr.destination_branch_id,
+            time: stampLabel,
+            detail: `${srcName} → ${dstName}: ${tr.received_qty} ${tr.unit} received vs ${tr.dispatched_qty} ${tr.unit} dispatched (${tr.discrepancy_qty} ${tr.unit} discrepancy: ${tr.discrepancy_reason || 'noted'}).`,
+            source: 'Stock transfer workflow',
+            to: targetUrl
+          });
+        } else if (Number(tr.discrepancy_qty) === 0 && isAllowed([tr.source_branch_id])) {
+          alerts.push({
+            id: `transfer:${tr.id}:Received`,
+            type: 'Goods received',
+            severity: 'info',
+            title: `${tr.id} · ${tr.ingredient_name} (${tr.received_qty} ${tr.unit}) · Received`,
+            branch: route,
+            branchId: tr.source_branch_id,
+            time: stampLabel,
+            detail: `${dstName} confirmed receipt of ${tr.received_qty} ${tr.unit} of ${tr.ingredient_name} from ${srcName}.`,
+            source: 'Stock transfer workflow',
+            to: targetUrl
+          });
+        }
+      } else if (tr.status === 'Cancelled' && isAllowed([tr.source_branch_id, tr.destination_branch_id])) {
+        alerts.push({
+          id: `transfer:${tr.id}:Cancelled`,
+          type: 'Transfer cancelled',
+          severity: 'warning',
+          title: `${tr.id} · ${tr.ingredient_name} (${qtySummary}) · Cancelled`,
+          branch: route,
+          branchId: tr.source_branch_id,
+          time: stampLabel,
+          detail: `Transfer of ${qtySummary} of ${tr.ingredient_name} (${srcName} → ${dstName}) was cancelled prior to dispatch.`,
+          source: 'Stock transfer workflow',
+          to: targetUrl
+        });
+      }
     });
   }
 

@@ -34,7 +34,7 @@ export function useScope() {
 
 export function useOperationalAlerts() {
   const { role, roleKey } = useAuth();
-  const { branches, orders, inventory, hasLiveData } = useData();
+  const { branches, orders, inventory, expiryBatches, expiryAlertDays, transfers, hasLiveData } = useData();
   const { scopeBranches, ids } = useScope();
   const { attendanceRecords, dismissedAlerts, readAlertIds, dismissAlert, markAlertRead, markAlertsRead } = useOperationsPreview();
   const date = new Date();
@@ -44,18 +44,25 @@ export function useOperationalAlerts() {
     orders: orders.filter((order) => ids.includes(order.branchId)),
     attendance: attendanceRecords.filter((record) => record.date === dateKey && ids.includes(record.branchId)),
     inventory: role.canManageInventory ? inventory.filter((item) => ids.includes(item.branchId)) : [],
+    expiryBatches: role.canManageInventory ? expiryBatches.filter((batch) => ids.includes(batch.branch_id)) : [],
+    expiryAlertDays,
+    transfers: role.canManageInventory ? transfers : [],
+    scopedBranchIds: ids,
     date,
     hasLiveData,
     includeBusinessAlerts: roleKey !== 'staff',
     includeInventoryAlerts: role.canManageInventory
   });
-  const routeKeys = { '/inventory': 'inventory', '/attendance': 'attendance', '/orders': 'orders', '/branches': 'branches', '/analytics': 'analytics' };
+  const routeKeys = { '/inventory': 'inventory', '/expiry': 'expiry', '/attendance': 'attendance', '/orders': 'orders', '/branches': 'branches', '/analytics': 'analytics' };
   const alerts = generated.filter((alert) => !dismissedAlerts.includes(alert.id))
-    .map((alert) => ({
-      ...alert,
-      to: alert.to && role.nav.includes(routeKeys[alert.to]) ? alert.to : null,
-      unread: !readAlertIds.includes(alert.id)
-    }));
+    .map((alert) => {
+      const basePath = alert.to ? alert.to.split('?')[0] : '';
+      return {
+        ...alert,
+        to: alert.to && role.nav.includes(routeKeys[basePath]) ? alert.to : null,
+        unread: !readAlertIds.includes(alert.id)
+      };
+    });
   return {
     alerts,
     unreadCount: alerts.filter((alert) => alert.unread).length,
